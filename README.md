@@ -2,6 +2,15 @@
 
 复现课程作业：在推荐算法框架 **ReChorus** 上复现论文 *Graph-less Collaborative Filtering*（SimRec），并与同类基线对比、完成消融实验。
 
+## 0. 同组并行仓库
+
+本课程作业由两人各自维护代码仓库，互为对照、互不修改：
+
+- **本仓库（re_SimRec）**：我方完成——SimRec 模型复现、三组消融（去预测蒸馏 / 去嵌入蒸馏 / 去自对比）、ML-1M 预处理脚本、DirectAU 基线与报告初稿。
+- **同组仓库** [TonyHo0303/ml_SimRec](https://github.com/TonyHo0303/ml_SimRec)：混合教师蒸馏（Mix）、六种改进方案、三种子复核与双评测协议。
+
+> 口径提示：本仓库采用 99 负例的 HR@K / NDCG@K；同组仓库另用采样 100 候选 + 全库 Recall@20 / NDCG@20 两套协议。两者数值不可直接横向比较，对照时需先确认评测口径。
+
 ## 1. 论文信息
 
 - **标题**：Graph-less Collaborative Filtering
@@ -69,7 +78,7 @@ python src/main.py --model_name DirectAU --emb_size 64 --gamma 0.3 --dataset Gro
 | BPRMF | 0.2928 | 0.2012 | 0.4167 | 0.2413 | 0.5272 | 0.2691 |
 | LightGCN | 0.3427 | 0.2329 | 0.4719 | 0.2749 | 0.5915 | 0.3051 |
 | DirectAU | 0.3533 | 0.2461 | 0.4656 | 0.2824 | 0.5892 | 0.3136 |
-| **SimRec（复现）** | 0.2862 | 0.1886 | 0.4032 | 0.2265 | 0.5179 | 0.2558 |
+| **SimRec（复现）** | 0.2868 | 0.1890 | 0.4032 | 0.2268 | 0.5186 | 0.2558 |
 
 ### 6.2 ML_1MTOPK（测试集）
 

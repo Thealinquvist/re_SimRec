@@ -13,10 +13,21 @@ ReChorus adaptation:
       - prediction-level KL distillation (soft target)
       - embedding-level InfoNCE distillation (teacher high-order layers >=2)
       - self contrastive regularization (uniformity)
+      - auxiliary BPR triple loss (--bprreg, optional improvement)
     Inference uses the graph-free student only.
+
+Reproduction note (CPU, Grocery/ML-1M):
+    - emb_size 64 + auxiliary BPR (bprreg 1.0) consistently improves over the
+      default emb_size 32 reproduction; see results/实验结果汇总.md.
+    - teacher_epoch 50 over-fits the frozen teacher and degrades the distilled
+      signal; keep teacher_epoch 20.
+    - student_depth 2 (extra LayerNorm residual block) was tried but hurt both
+      datasets; keep student_depth 1 (original single-block residual transform).
+
 CMD example:
-    python main.py --model_name SimRec --emb_size 32 --gnn_layer 2 --teacher_epoch 20 \
-        --cdreg 1e-2 --softreg 1.0 --screg 1.0 --tempsoft 0.03 --tempcd 0.1 --tempsc 1.0 \
+    python main.py --model_name SimRec --emb_size 64 --gnn_layer 2 --teacher_epoch 20 \
+        --bprreg 1.0 --cdreg 1e-2 --softreg 1.0 --screg 1.0 \
+        --tempsoft 0.03 --tempcd 0.1 --tempsc 1.0 \
         --lr 1e-3 --reg 1e-7 --batch_size 1024 --dataset 'Grocery_and_Gourmet_Food'
 """
 
@@ -83,18 +94,31 @@ class TeacherLightGCN(nn.Module):
 
 
 class StudentMLP(nn.Module):
-    """Light-weight MLP student: ID embedding + LeakyReLU residual transform."""
+    """Light-weight residual MLP student: ID embedding + residual transform.
 
-    def __init__(self, user_num, item_num, emb_size):
+    depth=1 keeps the original single-block LeakyReLU residual transform (shared W,
+    no LayerNorm/bias), identical to the paper reproduction.
+    depth>=2 appends extra residual Linear+LayerNorm blocks for higher capacity.
+    """
+
+    def __init__(self, user_num, item_num, emb_size, depth=1):
         super().__init__()
         initializer = nn.init.xavier_uniform_
         self.u_emb = nn.Parameter(initializer(torch.empty(user_num, emb_size)))
         self.i_emb = nn.Parameter(initializer(torch.empty(item_num, emb_size)))
+        self.depth = max(1, depth)
         self.W = nn.Parameter(initializer(torch.empty(emb_size, emb_size)))
+        self.extra = nn.ModuleList([
+            nn.ModuleList([nn.Linear(emb_size, emb_size), nn.LayerNorm(emb_size)])
+            for _ in range(self.depth - 1)
+        ])
         self.act = nn.LeakyReLU(negative_slope=0.5)
 
     def feature(self, emb):
-        return self.act(emb @ self.W) + emb
+        h = self.act(emb @ self.W) + emb
+        for linear, ln in self.extra:
+            h = ln(self.act(linear(h)) + h)
+        return h
 
     def forward(self):
         return self.u_emb, self.i_emb
@@ -120,6 +144,8 @@ class SimRec(GeneralModel):
         parser.add_argument('--tempsoft', type=float, default=0.03, help='Temperature for prediction distillation.')
         parser.add_argument('--tempcd', type=float, default=0.1, help='Temperature for embedding distillation.')
         parser.add_argument('--tempsc', type=float, default=1.0, help='Temperature for self contrast.')
+        parser.add_argument('--student_depth', type=int, default=1, help='Student residual MLP blocks (1=original).')
+        parser.add_argument('--bprreg', type=float, default=0.0, help='Auxiliary BPR triple-loss weight (0=disabled).')
         return GeneralModel.parse_model_args(parser)
 
     def __init__(self, args, corpus):
@@ -130,13 +156,16 @@ class SimRec(GeneralModel):
         self.cdreg, self.softreg, self.screg = args.cdreg, args.softreg, args.screg
         self.reg = args.reg
         self.tempsoft, self.tempcd, self.tempsc = args.tempsoft, args.tempcd, args.tempsc
+        self.student_depth = args.student_depth
+        self.bprreg = args.bprreg
 
         norm_adj = build_adjmat(self.user_num, self.item_num, corpus.train_clicked_set)
         self.norm_adj = sparse_to_sp_tensor(norm_adj).to(self.device)
 
         self.teacher = TeacherLightGCN(self.user_num, self.item_num, self.emb_size,
                                        self.gnn_layer, self.norm_adj)
-        self.student = StudentMLP(self.user_num, self.item_num, self.emb_size)
+        self.student = StudentMLP(self.user_num, self.item_num, self.emb_size,
+                                  depth=self.student_depth)
         self.apply(self.init_weights)
 
         # Stage 1: pre-train teacher before student training.
@@ -242,6 +271,13 @@ class SimRec(GeneralModel):
         soft_distill = -(t_p * (s_p + 1e-8).log() +
                          (1 - t_p) * (1 - s_p + 1e-8).log()).mean()
 
+        # 2b. Auxiliary BPR triple loss: calibrate positive/negative ordering.
+        if self.bprreg > 0:
+            neg_student = self.student.pair_score(su[u_ids], si[neg_i])
+            bpr_loss = -((pos_score - neg_student).sigmoid() + 1e-8).log().mean()
+        else:
+            bpr_loss = torch.zeros((), device=self.device)
+
         # 3. Embedding-level distillation: teacher high-order -> student
         emb_distill = (self._info_nce(su, high_u, u_ids, self.tempcd) +
                        self._info_nce(si, high_i, pos_i, self.tempcd))
@@ -256,12 +292,13 @@ class SimRec(GeneralModel):
                     self.student.i_emb.norm(2).square()) * self.reg
 
         loss = (main_loss + self.softreg * soft_distill + self.cdreg * emb_distill
-                + self.screg * self_contrast + reg_loss)
+                + self.screg * self_contrast + self.bprreg * bpr_loss + reg_loss)
 
         self._last_losses = {
             'main': float(main_loss.detach()),
             'soft': float(soft_distill.detach()),
             'emb': float(emb_distill.detach()),
             'selfc': float(self_contrast.detach()),
+            'bpr': float(bpr_loss.detach()),
         }
         return loss
