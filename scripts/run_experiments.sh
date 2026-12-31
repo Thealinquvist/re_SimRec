@@ -17,7 +17,7 @@ for ds in "${DATASETS[@]}"; do
   python3 main.py --model_name DirectAU --emb_size 64 --gamma 0.3 --epoch $EPOCH $COMMON --path $path --dataset $name
 
   # SimRec (reproduced)
-  python3 main.py --model_name SimRec --emb_size 32 --gnn_layer 2 --epoch $EPOCH $COMMON \
-    --cdreg 1e-3 --softreg 0.1 --screg 0.1 --tempcd 0.2 --tempsc 2.0 \
+  python3 main.py --model_name SimRec --emb_size 32 --gnn_layer 2 --teacher_epoch 20 --epoch $EPOCH $COMMON \
+    --cdreg 1e-2 --softreg 1.0 --screg 1.0 --tempsoft 0.03 --tempcd 0.1 --tempsc 1.0 \
     --path $path --dataset $name
 done
